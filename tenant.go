@@ -542,8 +542,12 @@ func (d *demesne) clearGroupLocked(s *tenant) error {
 		}
 	}
 	if free < need {
-		return fmt.Errorf("%s needs %s but only %s of %s is free (see /status: tenants[])",
-			s.specOf().name, gib(need), gib(free), gib(free+need))
+		total := free
+		if t, err := totalVRAM(dev); err == nil && t > 0 {
+			total = t
+		}
+		return fmt.Errorf("%s needs %s but only %s of %s is free on %s (see /status: tenants[])",
+			s.specOf().name, gib(need), gib(free), gib(total), dev)
 	}
 	holder, until := d.reserves.holder(dev)
 	return fmt.Errorf("%s needs %s and %s is free, but %s is reserved on %s until %s "+

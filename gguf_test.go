@@ -119,3 +119,19 @@ func TestTheDeviceLabelFollowsTheDeviceFlag(t *testing.T) {
 		}
 	}
 }
+
+// A per-layer KV head array must be honoured and a 4-bit cache counted as 0.5625 bytes: Qwen3.5-2B
+// measured 1901 MiB at 96k and was estimated at 3.7 GiB, so it could never be admitted on its card.
+func TestKVPerTokenUsesPerLayerHeadsAndFractionalCache(t *testing.T) {
+	f := ggufFacts{Layers: 4, Embd: 2048, Heads: 16, KVPerLayer: []int64{2, 2, 2, 2}}
+	got := kvBytesPerToken(f, "q4_0", "q4_0")
+	headDim := int64(2048 / 16)
+	want := 4 * int64(2) * headDim * (9 + 9) / 16
+	if got != want {
+		t.Fatalf("kv per token = %d, want %d", got, want)
+	}
+	uniform := kvBytesPerToken(ggufFacts{Layers: 4, Embd: 2048, Heads: 16, HeadsKV: 2}, "q4_0", "q4_0")
+	if uniform != want {
+		t.Fatalf("scalar head_count_kv disagrees with the array: %d vs %d", uniform, want)
+	}
+}

@@ -103,6 +103,27 @@ var reserveDevices = map[string]bool{"RX7900": true, "GT1030": true}
 
 // freeVRAM is what is left on that card, measured rather than inferred: the AMD card through sysfs,
 // the NVIDIA card through NVML's own tool because there is no sysfs equivalent.
+func totalVRAM(device string) (uint64, error) {
+	switch device {
+	case "RX7900":
+		if t := vramTotal(); t > 0 {
+			return t, nil
+		}
+		return 0, errors.New("no amd card")
+	case "GT1030":
+		out, err := exec.Command("nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits").Output()
+		if err != nil {
+			return 0, err
+		}
+		mb, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		return mb << 20, nil
+	}
+	return 0, fmt.Errorf("unknown device %q", device)
+}
+
 func freeVRAM(device string) (uint64, error) {
 	switch device {
 	case "RX7900":

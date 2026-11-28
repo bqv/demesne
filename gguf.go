@@ -10,14 +10,15 @@ import (
 )
 
 type ggufFacts struct {
-	NCtx     int64
-	NParams  int64
-	SizeByte int64
-	Quant    string
-	Layers   int64
-	Embd     int64
-	Heads    int64
-	HeadsKV  int64
+	NCtx       int64
+	NParams    int64
+	SizeByte   int64
+	Quant      string
+	Layers     int64
+	Embd       int64
+	Heads      int64
+	HeadsKV    int64
+	KVPerLayer []int64
 }
 
 const (
@@ -87,6 +88,7 @@ func readGGUF(path string) (ggufFacts, error) {
 	}
 	var fileType uint32
 	var archCtx, layers, embd, heads, headsKV int64
+	var kvPerLayer []int64
 	for i := uint64(0); i < kvs; i++ {
 		key, err := readGGUFString(fh)
 		if err != nil {
@@ -97,6 +99,20 @@ func readGGUF(path string) (ggufFacts, error) {
 			return ggufFacts{}, err
 		}
 		switch typ {
+		case ggufTypeArr:
+			// Several architectures store attention.head_count_kv per layer as an array, and a
+			// hybrid model can have KV on only some of them. Reading it as "absent" fell back to
+			// FULL heads for every layer, which is how a 1.9 GiB model was estimated at 3.7 GiB on
+			// a 2 GiB card and refused for ever (2026-11-28).
+			if strings.HasSuffix(key, ".attention.head_count_kv") {
+				vals, err := readGGUFArrayU32(fh)
+				if err != nil {
+					return ggufFacts{}, err
+				}
+				kvPerLayer = vals
+			} else if err := skipGGUFValue(fh, typ); err != nil {
+				return ggufFacts{}, err
+			}
 		case ggufTypeU32:
 			var v uint32
 			if err := binary.Read(fh, binary.LittleEndian, &v); err != nil {
@@ -170,7 +186,7 @@ func readGGUF(path string) (ggufFacts, error) {
 		return ggufFacts{}, err
 	}
 	return ggufFacts{NCtx: archCtx, NParams: params, SizeByte: fi.Size(), Quant: fileTypeName(fileType),
-		Layers: layers, Embd: embd, Heads: heads, HeadsKV: headsKV}, nil
+		Layers: layers, Embd: embd, Heads: heads, HeadsKV: headsKV, KVPerLayer: kvPerLayer}, nil
 }
 
 func readGGUFString(r io.Reader) (string, error) {
@@ -247,33 +263,50 @@ func fileTypeName(t uint32) string {
 // kvBytesPerToken is what one token of KV costs, given the model's shape and the cache types the
 // tenant asks for. This is the number that makes a declared footprint honest: weights alone let a
 // 1M-context rung claim 2.6 GiB and then ask the driver for 36.
+// kvBytesPerToken is the model's shape, layer by layer, times the cache cost of one element. Layer
+// by layer matters: a hybrid model puts KV on some layers and not others, and a per-layer
+// head_count_kv array is how it says so.
 func kvBytesPerToken(f ggufFacts, kType, vType string) int64 {
 	if f.Layers <= 0 || f.Embd <= 0 || f.Heads <= 0 {
 		return 0
 	}
-	kvHeads := f.HeadsKV
-	if kvHeads <= 0 {
-		kvHeads = f.Heads
-	}
 	headDim := f.Embd / f.Heads
-	kvDim := kvHeads * headDim
-	return f.Layers * kvDim * (bytesPerElement(kType) + bytesPerElement(vType))
+	perElem := cacheUnits(kType) + cacheUnits(vType)
+	var units int64
+	for layer := int64(0); layer < f.Layers; layer++ {
+		kvHeads := f.Heads
+		switch {
+		case len(f.KVPerLayer) > 0 && layer < int64(len(f.KVPerLayer)):
+			kvHeads = f.KVPerLayer[layer]
+		case f.HeadsKV > 0:
+			kvHeads = f.HeadsKV
+		}
+		units += kvHeads * headDim * perElem
+	}
+	return units / 16
 }
 
-func bytesPerElement(cacheType string) int64 {
+// cacheUnits is bytes per element in sixteenths, because a 4-bit cache is 18 bytes per 32 values
+// (0.5625), not one byte: rounding it up to a whole byte over-counts the KV of a long context by 78%
+// -- which on a 2 GiB card is the difference between fitting and being refused.
+func cacheUnits(cacheType string) int64 {
 	switch cacheType {
-	case "q4_0", "q4_1":
-		return 1
-	case "q5_0", "q5_1":
-		return 1
+	case "q4_0":
+		return 9
+	case "q4_1":
+		return 12
+	case "q5_0":
+		return 11
+	case "q5_1":
+		return 14
 	case "q8_0":
-		return 1
+		return 17
 	case "f16", "bf16":
-		return 2
+		return 32
 	case "f32":
-		return 4
+		return 64
 	}
-	return 2
+	return 32
 }
 
 // effectiveVRAMMB is the slot's real card footprint: weights, the KV its context needs, and a
@@ -313,4 +346,44 @@ func argValue(spec tenantSpec, names ...string) string {
 		}
 	}
 	return "f16"
+}
+
+func readGGUFArrayU32(r io.Reader) ([]int64, error) {
+	var elem uint32
+	if err := binary.Read(r, binary.LittleEndian, &elem); err != nil {
+		return nil, err
+	}
+	var count uint64
+	if err := binary.Read(r, binary.LittleEndian, &count); err != nil {
+		return nil, err
+	}
+	if count > 1<<20 {
+		return nil, fmt.Errorf("array too long")
+	}
+	out := make([]int64, 0, count)
+	for i := uint64(0); i < count; i++ {
+		switch elem {
+		case ggufTypeU32:
+			var v uint32
+			if err := binary.Read(r, binary.LittleEndian, &v); err != nil {
+				return nil, err
+			}
+			out = append(out, int64(v))
+		case ggufTypeI32:
+			var v int32
+			if err := binary.Read(r, binary.LittleEndian, &v); err != nil {
+				return nil, err
+			}
+			out = append(out, int64(v))
+		case ggufTypeU64:
+			var v uint64
+			if err := binary.Read(r, binary.LittleEndian, &v); err != nil {
+				return nil, err
+			}
+			out = append(out, int64(v))
+		default:
+			return nil, fmt.Errorf("head_count_kv array of type %d", elem)
+		}
+	}
+	return out, nil
 }
