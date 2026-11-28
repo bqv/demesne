@@ -1,11 +1,12 @@
 package main
 
 import (
-	"bufio"
-	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -61,19 +62,16 @@ func TestReservationsArePerCard(t *testing.T) {
 
 // A held reservation lives exactly as long as its connection: cancelling the request is the holder
 // dying, and the claim must be gone with it (flock semantics, no TTL needed).
-func TestAHeldReservationDiesWithItsConnection(t *testing.T) {
+// A held claim is a flock on a lock file: while the holder keeps the descriptor open the claim lives,
+// and the moment it closes -- process exit, crash, SIGKILL -- the watcher sees the lock free and drops
+// the claim. That is what makes the holder's lifetime the reservation's lifetime.
+func TestAHeldReservationDiesWithItsHoldersProcess(t *testing.T) {
 	d := newTestDemesne(t, testConfig(t))
 	srv := httptest.NewServer(d)
 	defer srv.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/reserve/hold",
+	resp, err := http.Post(srv.URL+"/reserve/hold", "application/json",
 		strings.NewReader(`{"bytes":1048576,"label":"bench","device":"GT1030"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Skipf("hold refused in this fixture (no GT1030 to measure): %v", err)
 	}
@@ -81,21 +79,35 @@ func TestAHeldReservationDiesWithItsConnection(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Skipf("hold refused in this fixture: %d", resp.StatusCode)
 	}
-	line, err := bufio.NewReader(resp.Body).ReadString('\n')
-	if err != nil || !strings.Contains(line, `"held":true`) {
-		t.Fatalf("no hold acknowledgement: %q (%v)", line, err)
+	var ack struct {
+		ID   string `json:"id"`
+		Lock string `json:"lock"`
 	}
-	if got := d.reserves.total("GT1030"); got != 1<<20 {
-		t.Fatalf("the hold did not register: %d", got)
+	if err := json.NewDecoder(resp.Body).Decode(&ack); err != nil || ack.ID == "" || ack.Lock == "" {
+		t.Fatalf("no lock in the acknowledgement: %+v (%v)", ack, err)
 	}
-	cancel()
-	resp.Body.Close()
-	deadline := time.Now().Add(5 * time.Second)
+	hold, err := os.OpenFile(ack.Lock, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(hold.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if d.reserves.total("GT1030") == 0 {
+		t.Fatal("the claim did not register")
+	}
+	if _, err := os.Stat(ack.Lock); err != nil {
+		t.Fatalf("lock file missing: %v", err)
+	}
+	hold.Close()
+
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
+		d.sweepReserveLocks()
 		if d.reserves.total("GT1030") == 0 {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatal("the reservation outlived its connection")
+	t.Fatal("the claim outlived its lock")
 }

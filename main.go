@@ -1686,6 +1686,7 @@ func main() {
 
 	go d.maintainCgroups()
 	go d.watchTenantsFile()
+	go d.watchReserveLocks()
 	go d.followActivity()
 
 	// The index is built before the listener opens, so the very first request routes by

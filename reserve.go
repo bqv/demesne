@@ -8,10 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ type reservation struct {
 	Bytes  uint64 `json:"bytes"`
 	Label  string `json:"label"`
 	HeldMS int64  `json:"held_ms"`
+	Lock   string `json:"lock,omitempty"`
 }
 
 type reserveBoard struct {
@@ -177,24 +180,20 @@ func (d *demesne) createReservation(req reserveRequest) (*reservation, []string,
 	stopped := d.stopOnDemandOn(req.Device)
 	res := &reservation{ID: newReserveID(), Device: req.Device, Bytes: req.Bytes, Label: req.Label,
 		HeldMS: time.Now().UnixMilli()}
+	res.Lock = reserveLockPath(res.ID)
 	d.reserves.add(res)
 	return res, stopped, nil
 }
 
-// handleReserveHold is flock, over HTTP: the claim lives exactly as long as this response stays open,
-// so the holder's process lifetime IS the reservation's lifetime and a crashed holder releases on EOF
-// with nothing to time out. A heartbeat every 10 s is what turns a dead peer into a write error.
+// handleReserveHold hands back a LOCK FILE the holder must flock and keep open: the kernel drops the
+// lock when the holder's process dies, so the claim's lifetime is the holder's lifetime with nothing to
+// time out and nothing to poll over TCP. An HTTP connection was tried first and failed the way only a
+// network can: a killed client left a half-open socket, the heartbeat wrote into it happily, and the
+// claim outlived the process that made it.
 func (d *demesne) handleReserveHold(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost && r.Method != http.MethodGet {
-		http.Error(w, "demesne: POST or GET required", http.StatusMethodNotAllowed)
-		return
-	}
-	req := reserveRequest{
-		Device: r.URL.Query().Get("device"),
-		Label:  r.URL.Query().Get("label"),
-	}
+	req := reserveRequest{Device: r.URL.Query().Get("device"), Label: r.URL.Query().Get("label")}
 	if r.Method == http.MethodPost {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
 			http.Error(w, "demesne: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -207,34 +206,70 @@ func (d *demesne) handleReserveHold(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "demesne: "+err.Error(), http.StatusConflict)
 		return
 	}
-	flusher, _ := w.(http.Flusher)
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.WriteHeader(http.StatusOK)
-	enc := json.NewEncoder(w)
-	_ = enc.Encode(map[string]any{"id": res.ID, "device": res.Device, "bytes": res.Bytes,
-		"label": res.Label, "stopped": stopped, "held": true})
-	if flusher != nil {
-		flusher.Flush()
+	if err := os.MkdirAll(reserveLockDir(), 0o700); err != nil {
+		d.reserves.release(res.ID)
+		http.Error(w, "demesne: lock dir: "+err.Error(), http.StatusInternalServerError)
+		return
 	}
-	beat := time.NewTicker(10 * time.Second)
-	defer beat.Stop()
+	if f, err := os.OpenFile(res.Lock, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		f.Close()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"id": res.ID, "device": res.Device, "bytes": res.Bytes, "label": res.Label,
+		"stopped": stopped, "lock": res.Lock,
+		"how": "open the lock path and flock(LOCK_EX) it, then keep the descriptor open: " +
+			"the kernel releases it when your process dies",
+	})
+}
+
+func reserveLockDir() string {
+	if dir := os.Getenv("DEMESNE_RESERVE_DIR"); dir != "" {
+		return dir
+	}
+	return filepath.Join(os.TempDir(), "demesne-reserve")
+}
+
+func reserveLockPath(id string) string { return filepath.Join(reserveLockDir(), id+".lock") }
+
+// watchReserveLocks is the flock half: a claim whose lock file nobody holds is a dead holder. Taking
+// the lock non-blockingly and getting it means its owner is gone, so the claim goes too. A file that
+// has not appeared yet gets a grace period, because a holder may take a moment to open it.
+func (d *demesne) watchReserveLocks() {
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
 	for {
 		select {
-		case <-r.Context().Done():
-			d.reserves.release(res.ID)
-			return
 		case <-d.done:
-			d.reserves.release(res.ID)
 			return
-		case <-beat.C:
-			if _, err := io.WriteString(w, "\n"); err != nil {
-				d.reserves.release(res.ID)
-				return
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
+		case <-t.C:
+			d.sweepReserveLocks()
 		}
+	}
+}
+
+func (d *demesne) sweepReserveLocks() {
+	for _, res := range d.reserves.snapshot() {
+		if res.Lock == "" {
+			continue
+		}
+		f, err := os.OpenFile(res.Lock, os.O_RDWR, 0o600)
+		if err != nil {
+			if time.Since(time.UnixMilli(res.HeldMS)) > 30*time.Second {
+				d.reserves.release(res.ID)
+			}
+			continue
+		}
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			f.Close()
+			d.reserves.release(res.ID)
+			_ = os.Remove(res.Lock)
+			log.Printf("reservation %s (%s, %s) released: its holder is gone", res.ID, res.Label, res.Device)
+			continue
+		}
+		f.Close()
 	}
 }
 
@@ -319,7 +354,7 @@ func reserveCommand(args []string, cfg config) {
 	fs := flag.NewFlagSet("reserve", flag.ExitOnError)
 	bytes := fs.String("bytes", "", "how much VRAM to hold, e.g. 1.7G or 1825361111")
 	device := fs.String("device", "", "RX7900 or GT1030")
-	label := fs.String("label", "external", "who is holding it")
+	label := fs.String("label", "", "who is holding it (default: the command's name)")
 	rest := splitCommand(args)
 	if err := fs.Parse(rest.args); err != nil {
 		os.Exit(2)
@@ -328,6 +363,13 @@ func reserveCommand(args []string, cfg config) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "demesne: --bytes: %v\n", err)
 		os.Exit(2)
+	}
+	if *label == "" {
+		if rest.cmd != "" {
+			*label = filepath.Base(rest.cmd)
+		} else {
+			*label = "external"
+		}
 	}
 	body, _ := json.Marshal(map[string]any{"bytes": n, "label": *label, "device": *device})
 	resp, errs := callBody(cfg, http.MethodPost, "/reserve/hold", body)
@@ -342,17 +384,29 @@ func reserveCommand(args []string, cfg config) {
 	var got struct {
 		ID      string   `json:"id"`
 		Stopped []string `json:"stopped"`
+		Lock    string   `json:"lock"`
 	}
 	if err := json.Unmarshal([]byte(resp), &got); err != nil || got.ID == "" {
 		fmt.Fprintf(os.Stderr, "demesne: reserve: %s\n", strings.TrimSpace(resp))
 		os.Exit(1)
 	}
+	hold, err := os.OpenFile(got.Lock, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "demesne: could not open the lock %s: %v\n", got.Lock, err)
+		os.Exit(1)
+	}
+	if err := syscall.Flock(int(hold.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		fmt.Fprintf(os.Stderr, "demesne: could not take the lock %s: %v\n", got.Lock, err)
+		os.Exit(1)
+	}
+	defer hold.Close()
 	if len(got.Stopped) > 0 {
-		fmt.Fprintf(os.Stderr, "demesne: reserved %s (stopped %s)\n", got.ID, strings.Join(got.Stopped, ", "))
+		fmt.Fprintf(os.Stderr, "demesne: holding %s as %s (stopped %s)\n", got.ID, *label, strings.Join(got.Stopped, ", "))
 	} else {
-		fmt.Fprintf(os.Stderr, "demesne: reserved %s\n", got.ID)
+		fmt.Fprintf(os.Stderr, "demesne: holding %s as %s\n", got.ID, *label)
 	}
 	release := func() {
+		_ = os.Remove(got.Lock)
 		_, _ = call(cfg, http.MethodDelete, "/reserve/"+got.ID)
 	}
 	sig := make(chan os.Signal, 1)
