@@ -437,7 +437,7 @@ func (d *demesne) modelsHandler(w http.ResponseWriter, r *http.Request) {
 func (d *demesne) servesPath(p string) bool {
 	switch {
 	case p == "/status", p == "/v1/models", p == "/estate/card", p == "/estate/metrics",
-		p == "/reload", p == "/rpc", p == "/reserve":
+		p == "/reload", p == "/rpc", p == "/reserve/hold":
 		return true
 	}
 	for _, prefix := range []string{"/v1/", "/tenants/", "/slots/", "/reserve/", "/sdapi/", "/inference/"} {

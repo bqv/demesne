@@ -549,10 +549,9 @@ func (d *demesne) clearGroupLocked(s *tenant) error {
 		return fmt.Errorf("%s needs %s but only %s of %s is free on %s (see /status: tenants[])",
 			s.specOf().name, gib(need), gib(free), gib(total), dev)
 	}
-	holder, until := d.reserves.holder(dev)
-	return fmt.Errorf("%s needs %s and %s is free, but %s is reserved on %s until %s "+
-		"(see /status: reservations[])", s.specOf().name, gib(need), gib(free), holder, dev,
-		until.Format("15:04:05"))
+	holder := d.reserves.holder(dev)
+	return fmt.Errorf("%s needs %s and %s is free, but %s is held on %s by a live connection "+
+		"(see /status: reservations[])", s.specOf().name, gib(need), gib(free), holder, dev)
 }
 
 func gib(n uint64) string { return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30)) }

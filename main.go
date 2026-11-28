@@ -921,9 +921,9 @@ func (d *demesne) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.handleMetrics(w, r)
 	case p == "/estate/events":
 		d.handleEvents(w, r)
-	case p == "/reserve", strings.HasPrefix(p, "/reserve/"):
-		if p == "/reserve" {
-			d.handleReserve(w, r)
+	case p == "/reserve/hold", strings.HasPrefix(p, "/reserve/"):
+		if p == "/reserve/hold" {
+			d.handleReserveHold(w, r)
 		} else {
 			d.handleReserveRelease(w, r)
 		}

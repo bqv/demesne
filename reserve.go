@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -21,12 +22,11 @@ import (
 // reservation is an external process's claim on one card's VRAM. It exists because the estate is not
 // the only thing that wants the GPU: a perplexity run and a load cannot both guess and both win.
 type reservation struct {
-	ID        string `json:"id"`
-	Device    string `json:"device"`
-	Bytes     uint64 `json:"bytes"`
-	Label     string `json:"label"`
-	ExpiresMS int64  `json:"expires_ms,omitempty"`
-	HeldMS    int64  `json:"held_ms"`
+	ID     string `json:"id"`
+	Device string `json:"device"`
+	Bytes  uint64 `json:"bytes"`
+	Label  string `json:"label"`
+	HeldMS int64  `json:"held_ms"`
 }
 
 type reserveBoard struct {
@@ -36,18 +36,9 @@ type reserveBoard struct {
 
 func newReserveBoard() *reserveBoard { return &reserveBoard{m: map[string]*reservation{}} }
 
-func (b *reserveBoard) prune(now time.Time) {
-	for id, r := range b.m {
-		if r.ExpiresMS > 0 && now.UnixMilli() >= r.ExpiresMS {
-			delete(b.m, id)
-		}
-	}
-}
-
 func (b *reserveBoard) total(device string) uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.prune(time.Now())
 	var n uint64
 	for _, r := range b.m {
 		if r.Device == device {
@@ -60,7 +51,6 @@ func (b *reserveBoard) total(device string) uint64 {
 func (b *reserveBoard) snapshot() []reservation {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.prune(time.Now())
 	out := make([]reservation, 0, len(b.m))
 	for _, r := range b.m {
 		out = append(out, *r)
@@ -81,7 +71,7 @@ func (b *reserveBoard) release(id string) bool {
 }
 
 // holder names the largest reservation on a device, for a refusal that says who is in the way.
-func (b *reserveBoard) holder(device string) (string, time.Time) {
+func (b *reserveBoard) holder(device string) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var best *reservation
@@ -94,9 +84,9 @@ func (b *reserveBoard) holder(device string) (string, time.Time) {
 		}
 	}
 	if best == nil {
-		return "", time.Time{}
+		return ""
 	}
-	return fmt.Sprintf("%.1f GiB by %s", float64(best.Bytes)/(1<<30), best.Label), time.UnixMilli(best.ExpiresMS)
+	return fmt.Sprintf("%.1f GiB by %s", float64(best.Bytes)/(1<<30), best.Label)
 }
 
 var reserveDevices = map[string]bool{"RX7900": true, "GT1030": true}
@@ -156,61 +146,96 @@ func newReserveID() string {
 	return "rsv-" + hex.EncodeToString(b)
 }
 
-func (d *demesne) handleReserve(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "demesne: POST required", http.StatusMethodNotAllowed)
-		return
-	}
-	var req struct {
-		Bytes  uint64 `json:"bytes"`
-		Label  string `json:"label"`
-		Device string `json:"device"`
-		TTLS   int64  `json:"ttl_s"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "demesne: "+err.Error(), http.StatusBadRequest)
-		return
-	}
+type reserveRequest struct {
+	Bytes  uint64 `json:"bytes"`
+	Label  string `json:"label"`
+	Device string `json:"device"`
+}
+
+func (d *demesne) createReservation(req reserveRequest) (*reservation, []string, error) {
 	if !reserveDevices[req.Device] {
-		http.Error(w, "demesne: device is required and must be RX7900 or GT1030 "+
-			"(a reservation is a VRAM claim; the CPU has none, and host memory belongs to the cgroup fence)",
-			http.StatusBadRequest)
-		return
+		return nil, nil, fmt.Errorf("device is required and must be RX7900 or GT1030 " +
+			"(a reservation is a VRAM claim; the CPU has none, and host memory belongs to the cgroup fence)")
 	}
 	if req.Bytes == 0 {
-		http.Error(w, "demesne: bytes is required", http.StatusBadRequest)
-		return
+		return nil, nil, errors.New("bytes is required")
 	}
 	if req.Label == "" {
 		req.Label = "external"
 	}
-	// What can be made available: free now, plus what on-demand tenants on that card hold and would
-	// give up. keep and resident are policy, and a reservation must not silently stop them.
 	free, err := freeVRAM(req.Device)
 	if err != nil {
-		http.Error(w, "demesne: cannot measure "+req.Device+": "+err.Error(), http.StatusConflict)
-		return
+		return nil, nil, fmt.Errorf("cannot measure %s: %w", req.Device, err)
 	}
 	reclaimable, _ := d.reclaimableOn(req.Device)
-	if free+reclaimable < req.Bytes {
-		held := d.reserves.total(req.Device)
-		http.Error(w, fmt.Sprintf("demesne: %s has %s free and %s reclaimable from on-demand tenants, "+
-			"but the reservation wants %s; %s already reserved", req.Device,
-			gib(free), gib(reclaimable), gib(req.Bytes), gib(held)), http.StatusConflict)
-		return
+	already := d.reserves.total(req.Device)
+	if free+reclaimable < req.Bytes+already {
+		return nil, nil, fmt.Errorf("%s has %s free and %s reclaimable from on-demand tenants, "+
+			"but the reservation wants %s and %s is already reserved", req.Device,
+			gib(free), gib(reclaimable), gib(req.Bytes), gib(already))
 	}
 	stopped := d.stopOnDemandOn(req.Device)
 	res := &reservation{ID: newReserveID(), Device: req.Device, Bytes: req.Bytes, Label: req.Label,
 		HeldMS: time.Now().UnixMilli()}
-	if req.TTLS > 0 {
-		res.ExpiresMS = time.Now().Add(time.Duration(req.TTLS) * time.Second).UnixMilli()
-	}
 	d.reserves.add(res)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"id": res.ID, "device": res.Device, "bytes": res.Bytes, "label": res.Label,
-		"expires_ms": res.ExpiresMS, "stopped": stopped,
-	})
+	return res, stopped, nil
+}
+
+// handleReserveHold is flock, over HTTP: the claim lives exactly as long as this response stays open,
+// so the holder's process lifetime IS the reservation's lifetime and a crashed holder releases on EOF
+// with nothing to time out. A heartbeat every 10 s is what turns a dead peer into a write error.
+func (d *demesne) handleReserveHold(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		http.Error(w, "demesne: POST or GET required", http.StatusMethodNotAllowed)
+		return
+	}
+	req := reserveRequest{
+		Device: r.URL.Query().Get("device"),
+		Label:  r.URL.Query().Get("label"),
+	}
+	if r.Method == http.MethodPost {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "demesne: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	if n, err := strconv.ParseUint(r.URL.Query().Get("bytes"), 10, 64); err == nil && n > 0 {
+		req.Bytes = n
+	}
+	res, stopped, err := d.createReservation(req)
+	if err != nil {
+		http.Error(w, "demesne: "+err.Error(), http.StatusConflict)
+		return
+	}
+	flusher, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.WriteHeader(http.StatusOK)
+	enc := json.NewEncoder(w)
+	_ = enc.Encode(map[string]any{"id": res.ID, "device": res.Device, "bytes": res.Bytes,
+		"label": res.Label, "stopped": stopped, "held": true})
+	if flusher != nil {
+		flusher.Flush()
+	}
+	beat := time.NewTicker(10 * time.Second)
+	defer beat.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			d.reserves.release(res.ID)
+			return
+		case <-d.done:
+			d.reserves.release(res.ID)
+			return
+		case <-beat.C:
+			if _, err := io.WriteString(w, "\n"); err != nil {
+				d.reserves.release(res.ID)
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
 }
 
 func (d *demesne) handleReserveRelease(w http.ResponseWriter, r *http.Request) {
@@ -293,7 +318,6 @@ func deviceOf(spec tenantSpec) string { return cardLabel(spec) }
 func reserveCommand(args []string, cfg config) {
 	fs := flag.NewFlagSet("reserve", flag.ExitOnError)
 	bytes := fs.String("bytes", "", "how much VRAM to hold, e.g. 1.7G or 1825361111")
-	ttl := fs.Duration("ttl", 30*time.Minute, "release after this long even if the holder dies")
 	device := fs.String("device", "", "RX7900 or GT1030")
 	label := fs.String("label", "external", "who is holding it")
 	rest := splitCommand(args)
@@ -305,9 +329,8 @@ func reserveCommand(args []string, cfg config) {
 		fmt.Fprintf(os.Stderr, "demesne: --bytes: %v\n", err)
 		os.Exit(2)
 	}
-	body, _ := json.Marshal(map[string]any{"bytes": n, "label": *label, "device": *device,
-		"ttl_s": int64(ttl.Seconds())})
-	resp, errs := callBody(cfg, http.MethodPost, "/reserve", body)
+	body, _ := json.Marshal(map[string]any{"bytes": n, "label": *label, "device": *device})
+	resp, errs := callBody(cfg, http.MethodPost, "/reserve/hold", body)
 	if resp == "" {
 		fmt.Fprintf(os.Stderr, "demesne: reserve: %s\n", strings.Join(errs, "; "))
 		os.Exit(1)
