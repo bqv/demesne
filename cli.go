@@ -89,6 +89,9 @@ func runSubcommand(sub string, cfg config) {
 	case "check":
 		runCheck(cfg)
 		return
+	case "reserve":
+		reserveCommand(os.Args[1:], cfg)
+		return
 	case "convert":
 		if len(os.Args) < 3 {
 			fmt.Fprintln(os.Stderr, "usage: demesne convert <tenants.ini> <tenants.toml>")

@@ -355,8 +355,8 @@ func reserveCommand(args []string, cfg config) {
 	bytes := fs.String("bytes", "", "how much VRAM to hold, e.g. 1.7G or 1825361111")
 	device := fs.String("device", "", "RX7900 or GT1030")
 	label := fs.String("label", "", "who is holding it (default: the command's name)")
-	rest := splitCommand(args)
-	if err := fs.Parse(rest.args); err != nil {
+	flags, cmd, cmdArgs := splitAtDashDash(args)
+	if err := fs.Parse(flags); err != nil {
 		os.Exit(2)
 	}
 	n, err := parseBytes(*bytes)
@@ -365,8 +365,8 @@ func reserveCommand(args []string, cfg config) {
 		os.Exit(2)
 	}
 	if *label == "" {
-		if rest.cmd != "" {
-			*label = filepath.Base(rest.cmd)
+		if cmd != "" {
+			*label = filepath.Base(cmd)
 		} else {
 			*label = "external"
 		}
@@ -413,16 +413,16 @@ func reserveCommand(args []string, cfg config) {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	done := make(chan int, 1)
 	go func() {
-		cmd := exec.Command(rest.cmd, rest.args...)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		cmd.Env = append(os.Environ(), "DEMESNE_RESERVATION="+got.ID)
-		if err := cmd.Start(); err != nil {
+		child := exec.Command(cmd, cmdArgs...)
+		child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr
+		child.Env = append(os.Environ(), "DEMESNE_RESERVATION="+got.ID)
+		if err := child.Start(); err != nil {
 			fmt.Fprintf(os.Stderr, "demesne: %v\n", err)
 			done <- 127
 			return
 		}
-		_ = cmd.Wait()
-		done <- cmd.ProcessState.ExitCode()
+		_ = child.Wait()
+		done <- child.ProcessState.ExitCode()
 	}()
 	select {
 	case code := <-done:
@@ -435,21 +435,20 @@ func reserveCommand(args []string, cfg config) {
 	}
 }
 
-type commandTail struct {
-	cmd  string
-	args []string
-}
-
-func splitCommand(args []string) commandTail {
+// splitAtDashDash divides the verb's arguments into the flags before "--" and the command after it.
+func splitAtDashDash(args []string) (flags []string, cmd string, cmdArgs []string) {
 	for i, a := range args {
-		if a == "--" {
-			if i+1 < len(args) {
-				return commandTail{cmd: args[i+1], args: args[i+2:]}
-			}
-			return commandTail{}
+		if a != "--" {
+			continue
 		}
+		flags = args[:i]
+		if i+1 < len(args) {
+			cmd = args[i+1]
+			cmdArgs = args[i+2:]
+		}
+		return flags, cmd, cmdArgs
 	}
-	return commandTail{}
+	return args, "", nil
 }
 
 func parseBytes(s string) (uint64, error) {
