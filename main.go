@@ -1602,6 +1602,9 @@ func (d *demesne) handleTenantControl(w http.ResponseWriter, r *http.Request) {
 
 // --------------------------------------------------------------------- main
 
+// verbArgs is everything after the verb on the command line, for the verbs that parse their own flags.
+var verbArgs []string
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("demesne: ")
@@ -1610,7 +1613,15 @@ func main() {
 	sub := ""
 	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
 		sub = os.Args[1]
-		os.Args = append(os.Args[:1], os.Args[2:]...)
+		verbArgs = append([]string(nil), os.Args[2:]...)
+		// A verb with flags of its own (reserve --bytes, convert in out) must keep them away from
+		// loadConfig's flag set, which parses whatever is left after the verb is stripped.
+		switch sub {
+		case "reserve", "convert":
+			os.Args = os.Args[:1]
+		default:
+			os.Args = append(os.Args[:1], verbArgs...)
+		}
 	}
 	cfg := loadConfig()
 	if sub != "" {

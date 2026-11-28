@@ -90,23 +90,23 @@ func runSubcommand(sub string, cfg config) {
 		runCheck(cfg)
 		return
 	case "reserve":
-		reserveCommand(os.Args[1:], cfg)
+		reserveCommand(verbArgs, cfg)
 		return
 	case "convert":
-		if len(os.Args) < 3 {
+		if len(verbArgs) < 2 {
 			fmt.Fprintln(os.Stderr, "usage: demesne convert <tenants.ini> <tenants.toml>")
 			os.Exit(2)
 		}
-		sections, err := parseTenantsFile(os.Args[1])
+		sections, err := parseTenantsFile(verbArgs[0])
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "demesne: convert: %v\n", err)
 			os.Exit(1)
 		}
-		if err := writeTenantsTOML(os.Args[2], sections); err != nil {
+		if err := writeTenantsTOML(verbArgs[1], sections); err != nil {
 			fmt.Fprintf(os.Stderr, "demesne: convert: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("wrote %s (%d tenants)\n", os.Args[2], len(sections))
+		fmt.Printf("wrote %s (%d tenants)\n", verbArgs[1], len(sections))
 		return
 	case "supervise":
 		supervise(cfg)
