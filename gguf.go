@@ -19,6 +19,9 @@ type ggufFacts struct {
 	Heads      int64
 	HeadsKV    int64
 	KVPerLayer []int64
+	KeyLen     int64
+	ValueLen   int64
+	FullAttn   int64
 }
 
 const (
@@ -89,6 +92,7 @@ func readGGUF(path string) (ggufFacts, error) {
 	var fileType uint32
 	var archCtx, layers, embd, heads, headsKV int64
 	var kvPerLayer []int64
+	var keyLen, valueLen, fullAttn int64
 	for i := uint64(0); i < kvs; i++ {
 		key, err := readGGUFString(fh)
 		if err != nil {
@@ -131,6 +135,12 @@ func readGGUF(path string) (ggufFacts, error) {
 				heads = int64(v)
 			case strings.HasSuffix(key, ".attention.head_count_kv"):
 				headsKV = int64(v)
+			case strings.HasSuffix(key, ".attention.key_length"):
+				keyLen = int64(v)
+			case strings.HasSuffix(key, ".attention.value_length"):
+				valueLen = int64(v)
+			case strings.HasSuffix(key, ".full_attention_interval"):
+				fullAttn = int64(v)
 			}
 		case ggufTypeI32:
 			var v int32
@@ -186,7 +196,8 @@ func readGGUF(path string) (ggufFacts, error) {
 		return ggufFacts{}, err
 	}
 	return ggufFacts{NCtx: archCtx, NParams: params, SizeByte: fi.Size(), Quant: fileTypeName(fileType),
-		Layers: layers, Embd: embd, Heads: heads, HeadsKV: headsKV, KVPerLayer: kvPerLayer}, nil
+		Layers: layers, Embd: embd, Heads: heads, HeadsKV: headsKV, KVPerLayer: kvPerLayer,
+		KeyLen: keyLen, ValueLen: valueLen, FullAttn: fullAttn}, nil
 }
 
 func readGGUFString(r io.Reader) (string, error) {
@@ -270,10 +281,23 @@ func kvBytesPerToken(f ggufFacts, kType, vType string) int64 {
 	if f.Layers <= 0 || f.Embd <= 0 || f.Heads <= 0 {
 		return 0
 	}
-	headDim := f.Embd / f.Heads
-	perElem := cacheUnits(kType) + cacheUnits(vType)
+	keyDim, valDim := f.Embd/f.Heads, f.Embd/f.Heads
+	if f.KeyLen > 0 {
+		keyDim = f.KeyLen
+	}
+	if f.ValueLen > 0 {
+		valDim = f.ValueLen
+	}
+	// A hybrid model (qwen35, qwen3next and friends) keeps a KV cache on only every
+	// full_attention_interval-th layer; the rest are linear/SSM layers with a fixed-size state.
+	// Counting all of them is how a 1.9 GiB model was estimated at 2.7 GiB.
+	layersWithKV := f.Layers
+	if f.FullAttn > 1 {
+		layersWithKV = (f.Layers + f.FullAttn - 1) / f.FullAttn
+	}
+	kUnits, vUnits := cacheUnits(kType), cacheUnits(vType)
 	var units int64
-	for layer := int64(0); layer < f.Layers; layer++ {
+	for layer := int64(0); layer < layersWithKV; layer++ {
 		kvHeads := f.Heads
 		switch {
 		case len(f.KVPerLayer) > 0 && layer < int64(len(f.KVPerLayer)):
@@ -281,7 +305,7 @@ func kvBytesPerToken(f ggufFacts, kType, vType string) int64 {
 		case f.HeadsKV > 0:
 			kvHeads = f.HeadsKV
 		}
-		units += kvHeads * headDim * perElem
+		units += kvHeads * (keyDim*kUnits + valDim*vUnits)
 	}
 	return units / 16
 }
@@ -324,7 +348,7 @@ func effectiveVRAMMB(spec tenantSpec) int64 {
 		total += kvBytesPerToken(f, argValue(spec, "-ctk", "--cache-type-k"), argValue(spec, "-ctv", "--cache-type-v")) * ctx
 	}
 	total = total / (1 << 20)
-	margin := int64(200)
+	margin := int64(128)
 	if spec.group == "gpu" {
 		margin = 700
 	}
