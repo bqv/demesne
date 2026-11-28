@@ -45,10 +45,21 @@ var tenantKeys = map[string]bool{
 type tenantSection struct {
 	name string
 	kv   map[string]string
+	argv []string
 	line int
 }
 
+func sectionArgs(sec tenantSection) []string {
+	if sec.argv != nil {
+		return sec.argv
+	}
+	return fields(sec.kv[keyArgs])
+}
+
 func parseTenantsFile(path string) ([]tenantSection, error) {
+	if strings.HasSuffix(strings.ToLower(path), ".toml") {
+		return parseTenantsTOML(path)
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -118,7 +129,7 @@ func specFromSection(sec tenantSection, c config) (tenantSpec, error) {
 		return tenantSpec{}, fmt.Errorf("%s: kind=model needs models or aliases, or nothing can address it", sec.name)
 	}
 	spec := tenantSpec{
-		name: sec.name, url: url, bin: kv[keyBin], args: fields(kv[keyArgs]),
+		name: sec.name, url: url, bin: kv[keyBin], args: sectionArgs(sec),
 		env: fields(kv[keyEnv]), dir: kv[keyDir], models: models, aliases: aliases,
 		group: kv[keyGroup], policy: pol, kind: kind, cgroup: c.memLimits(sec.name, kv),
 		boot: pol == policyResident || strings.EqualFold(kv[keyStart], "boot"),

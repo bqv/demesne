@@ -89,6 +89,22 @@ func runSubcommand(sub string, cfg config) {
 	case "check":
 		runCheck(cfg)
 		return
+	case "convert":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: demesne convert <tenants.ini> <tenants.toml>")
+			os.Exit(2)
+		}
+		sections, err := parseTenantsFile(os.Args[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "demesne: convert: %v\n", err)
+			os.Exit(1)
+		}
+		if err := writeTenantsTOML(os.Args[2], sections); err != nil {
+			fmt.Fprintf(os.Stderr, "demesne: convert: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("wrote %s (%d tenants)\n", os.Args[2], len(sections))
+		return
 	case "supervise":
 		supervise(cfg)
 		return
