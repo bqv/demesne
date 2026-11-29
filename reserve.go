@@ -249,6 +249,34 @@ func (d *demesne) watchReserveLocks() {
 }
 
 func (d *demesne) sweepReserveLocks() {
+	live := map[string]bool{}
+	for _, res := range d.reserves.snapshot() {
+		if res.Lock != "" {
+			live[res.Lock] = true
+		}
+	}
+	// A lock file with no claim behind it is litter from a previous daemon (a restart clears the board
+	// but not the files). It cannot be a live claim: every claim is in the board before its file exists,
+	// and the holder was cleared with the board.
+	if entries, err := os.ReadDir(reserveLockDir()); err == nil {
+		for _, e := range entries {
+			path := filepath.Join(reserveLockDir(), e.Name())
+			if live[path] || !strings.HasSuffix(e.Name(), ".lock") {
+				continue
+			}
+			f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+			if err != nil {
+				continue
+			}
+			if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				f.Close()
+				_ = os.Remove(path)
+				continue
+			}
+			f.Close()
+		}
+	}
 	for _, res := range d.reserves.snapshot() {
 		if res.Lock == "" {
 			continue
