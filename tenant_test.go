@@ -115,6 +115,7 @@ func TestOnDemandTenantSpawnsAndEvicts(t *testing.T) {
 	cfg := testConfig(t)
 	d := newTestDemesne(t, cfg)
 	sd := d.tenantByName("sd")
+	sd.spec.policy = policyOnDemand
 
 	if up, _ := sd.isUp(); up {
 		t.Fatal("sd is up before any request")
@@ -286,6 +287,7 @@ func TestChatEvictsTheMediaChild(t *testing.T) {
 	cfg := testConfig(t)
 	d := newTestDemesne(t, cfg)
 	sd := d.tenantByName("sd")
+	sd.spec.policy = policyOnDemand
 	if err := d.ensure(sd); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
@@ -368,6 +370,7 @@ func TestRelease(t *testing.T) {
 	cfg := testConfig(t)
 	d := newTestDemesne(t, cfg)
 	sd := d.tenantByName("sd")
+	sd.spec.policy = policyOnDemand
 	if err := d.ensure(sd); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}

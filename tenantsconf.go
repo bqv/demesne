@@ -128,6 +128,10 @@ func specFromSection(sec tenantSection, c config) (tenantSpec, error) {
 	if kind == kindModel && len(models) == 0 && len(aliases) == 0 {
 		return tenantSpec{}, fmt.Errorf("%s: kind=model needs models or aliases, or nothing can address it", sec.name)
 	}
+	if pol == policyProtected && kind != kindMedia && kind != kindAudio {
+		return tenantSpec{}, fmt.Errorf("%s: policy=protected is for media work that cannot be resumed "+
+			"(kind media or audio); a model tenant that can never be evicted would pin the card", sec.name)
+	}
 	spec := tenantSpec{
 		name: sec.name, url: url, bin: kv[keyBin], args: sectionArgs(sec),
 		env: fields(kv[keyEnv]), dir: kv[keyDir], models: models, aliases: aliases,
@@ -188,10 +192,12 @@ func parsePolicy(s string) (policy, error) {
 		return policyResident, nil
 	case "keep", "sticky":
 		return policyKeep, nil
+	case "protected", "pinned":
+		return policyProtected, nil
 	case "warm":
 		return 0, fmt.Errorf("policy %q is retired: a tenant that must stay up is %q, and the big card keeps nothing resident", s, "resident")
 	}
-	return 0, fmt.Errorf("unknown policy %q (on-demand or external)", s)
+	return 0, fmt.Errorf("unknown policy %q (on-demand, keep, resident, protected or external)", s)
 }
 
 func (c config) memLimits(tenant string, kv map[string]string) memLimit {

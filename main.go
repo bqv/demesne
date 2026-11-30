@@ -53,7 +53,7 @@ import (
 // version is the contract a consumer can gate on. It moves whenever the shape of an API changes,
 // and the change is announced, because a version that only moves for releases makes gating
 // worthless.
-const version = "0.7.0" // 0.3.x: slots[] -> tenants[], per-tenant load rows, argv[0] labels; 0.5.0: tenant activity; 0.6.0: reservations (POST/DELETE /reserve, /status reservations[]); 0.7.0: reservations are flock-held, expires_ms gone, lock added
+const version = "0.8.0" // 0.3.x: slots[] -> tenants[], per-tenant load rows, argv[0] labels; 0.5.0: tenant activity; 0.6.0: reservations (POST/DELETE /reserve, /status reservations[]); 0.7.0: reservations are flock-held, expires_ms gone, lock added; 0.8.0: policy=protected for media engines
 
 // The environment keeps stadi's names working, because conf.d/stadi already exports
 // them and a rename that breaks the deployed service at boot is not a rename, it is an
@@ -532,7 +532,7 @@ func buildTenants(c config) []tenantSpec {
 		{
 			name: "sd", url: c.sd.url, bin: c.sd.bin, args: c.sd.args, env: c.sd.env, dir: c.sd.dir,
 			kind:  kindMedia,
-			group: "gpu", vram: true, policy: policyOnDemand, idle: c.idle,
+			group: "gpu", vram: true, policy: policyProtected, idle: c.idle,
 			routed: true, fallback: false, cgroup: c.sd.cgroup,
 		},
 		// CPU-only and therefore in no group: it contends for neither the card nor a
@@ -1117,6 +1117,9 @@ func (d *demesne) claimCard(w http.ResponseWriter, r *http.Request, s *tenant) b
 	}
 	if free, err := freeVRAM(dev); err == nil && need > 0 && free < need {
 		for _, other := range d.cardSiblings(s) {
+			if other.specOf().policy == policyProtected || other.specOf().policy == policyResident {
+				continue
+			}
 			d.drainPeer(other)
 			d.evict(other, stopChat, "a request for "+s.specOf().name+" wants the card")
 			if free += uint64(other.specOf().vramMB) << 20; free >= need {

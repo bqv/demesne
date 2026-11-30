@@ -30,6 +30,8 @@ func parseTenantKind(s string) (tenantKind, error) {
 		return kindMedia, nil
 	case "audio":
 		return kindAudio, nil
+	case "protected":
+		return kindMedia, nil
 	}
 	return 0, fmt.Errorf("unknown kind %q (model, media or audio)", s)
 }

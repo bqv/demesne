@@ -50,7 +50,7 @@ func TestTheFiveDefaultsAreUnchanged(t *testing.T) {
 		{
 			name: "sd", url: "http://127.0.0.1:55558", bin: "/bin/sd", args: []string{"--sd"},
 			env: []string{"SD=1"}, dir: "/srv/sd", kind: kindMedia, group: "gpu", vram: true,
-			policy: policyOnDemand, idle: 30 * time.Minute, routed: true,
+			policy: policyProtected, idle: 30 * time.Minute, routed: true,
 			cgroup: memLimit{leaf: "/sys/fs/cgroup/estate/sd"},
 		},
 		{

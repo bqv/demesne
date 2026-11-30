@@ -96,32 +96,61 @@ func listenInodes(port int) map[string]bool {
 // reclaimTenant takes the tenant's port back from a process that is provably ours. It reports
 // whether it killed anything; an error is a refusal with the reason, and the port is left
 // alone.
-func (d *demesne) reclaimTenant(s *tenant) (bool, error) {
+// oursHolder returns the pid holding the tenant's endpoint, but only when it is provably ours: in the
+// tenant's own cgroup leaf, running the tenant's binary. pid 0 means nobody holds it.
+func (d *demesne) oursHolder(s *tenant) (int, error) {
 	pid, ok := procEndpointPID(s.specOf().url, s.port())
 	if !ok {
-		return false, nil
+		return 0, nil
 	}
 	m := s.specOf().cgroup
 	if !m.set() {
-		return false, fmt.Errorf("%s is held by pid %d, and this tenant has no cgroup fence "+
-			"to prove the holder is ours; refusing to kill it", endpointName(s.specOf().url, s.port()), pid)
+		return 0, fmt.Errorf("%s is held by pid %d, and this tenant has no cgroup fence "+
+			"to prove the holder is ours; refusing to touch it", endpointName(s.specOf().url, s.port()), pid)
 	}
 	if joined, err := inCgroup(pid, m.leaf); err != nil || !joined {
-		return false, fmt.Errorf("%s is held by pid %d, which is not in %s; refusing to kill it",
+		return 0, fmt.Errorf("%s is held by pid %d, which is not in %s; refusing to touch it",
 			endpointName(s.specOf().url, s.port()), pid, m.leaf)
 	}
 	exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
 	if err != nil {
-		return false, fmt.Errorf("%s is held by pid %d, whose executable cannot be read: %v",
+		return 0, fmt.Errorf("%s is held by pid %d, whose executable cannot be read: %v",
 			endpointName(s.specOf().url, s.port()), pid, err)
 	}
 	if filepath.Base(exe) != filepath.Base(s.specOf().bin) {
-		return false, fmt.Errorf("%s is held by pid %d, which is running %s, not %s; refusing to kill it",
+		return 0, fmt.Errorf("%s is held by pid %d, which is running %s, not %s; refusing to touch it",
 			endpointName(s.specOf().url, s.port()), pid, filepath.Base(exe), filepath.Base(s.specOf().bin))
 	}
+	return pid, nil
+}
 
-	log.Printf("%s: pid %d is holding %s and is provably ours (in %s, running %s); reclaiming it",
-		s.specOf().name, pid, endpointName(s.specOf().url, s.port()), m.leaf, filepath.Base(exe))
+// adoptTenant records a live child that is provably ours instead of killing it and starting another.
+// Killing a healthy engine to take back a socket it is already serving is how Kev came to be restarted
+// once a minute: every ensure saw "not up" and "socket held", and the reclaim killed the child that
+// had just been readied.
+func (d *demesne) adoptTenant(s *tenant) (bool, error) {
+	pid, err := d.oursHolder(s)
+	if err != nil || pid == 0 {
+		return false, err
+	}
+	s.mu.Lock()
+	s.pid, s.up, s.readyAt, s.cgJoined, s.cgAt = pid, true, time.Now(), true, time.Now()
+	s.foreign = false
+	s.mu.Unlock()
+	log.Printf("%s: adopting pid %d, which is holding %s and is provably ours",
+		s.specOf().name, pid, endpointName(s.specOf().url, s.port()))
+	return true, nil
+}
+
+// reclaimTenant is the operator verb: take the endpoint back by force and let the spawn path start a
+// fresh child. It is not used by ordinary requests -- those adopt.
+func (d *demesne) reclaimTenant(s *tenant) (bool, error) {
+	pid, err := d.oursHolder(s)
+	if err != nil || pid == 0 {
+		return false, err
+	}
+	log.Printf("%s: pid %d is holding %s and is provably ours; reclaiming it",
+		s.specOf().name, pid, endpointName(s.specOf().url, s.port()))
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
 	_ = syscall.Kill(pid, syscall.SIGTERM)
 	if waitEndpointFree(s.specOf().url, 5*time.Second) {

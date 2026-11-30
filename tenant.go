@@ -60,10 +60,11 @@ import (
 type policy int
 
 const (
-	policyExternal policy = iota // supervised elsewhere (OpenRC); route only
-	policyOnDemand               // spawn for a request, evict when idle
-	policyResident               // spawn at startup, restart with backoff, never evicted
-	policyKeep                   // spawn at startup like a resident, but give the card back when
+	policyExternal  policy = iota // supervised elsewhere (OpenRC); route only
+	policyOnDemand                // spawn for a request, evict when idle
+	policyResident                // spawn at startup, restart with backoff, never evicted
+	policyProtected               // media work that cannot be resumed: never auto-evicted
+	policyKeep                    // spawn at startup like a resident, but give the card back when
 	// another tenant needs it: no idle timer, eviction only for fitting
 )
 
@@ -75,6 +76,8 @@ func (p policy) String() string {
 		return "resident"
 	case policyKeep:
 		return "keep"
+	case policyProtected:
+		return "protected"
 	default:
 		return "external"
 	}
@@ -375,7 +378,8 @@ func (s *tenant) armIdleLocked(d *demesne) {
 	}
 	// A resident tenant is the operator saying "keep this up": it is not idle-evicted, and a
 	// timer here was evicting the aux embedder every five minutes.
-	if s.specOf().policy == policyResident || s.specOf().policy == policyKeep || s.specOf().idle <= 0 {
+	if s.specOf().policy == policyResident || s.specOf().policy == policyKeep ||
+		s.specOf().policy == policyProtected || s.specOf().idle <= 0 {
 		return
 	}
 	s.timer = time.AfterFunc(s.specOf().idle, func() {
@@ -400,7 +404,7 @@ func (d *demesne) ensure(s *tenant) error {
 	// reclaim.go. It can wait for a process to die, and no other transition should queue
 	// behind that.
 	if up, _ := s.isUp(); !up && portAlive(s.specOf().url) {
-		_, _ = d.reclaimTenant(s)
+		_, _ = d.adoptTenant(s)
 	}
 	d.transition.Lock()
 	defer d.transition.Unlock()
@@ -491,7 +495,8 @@ func (d *demesne) clearGroupLocked(s *tenant) error {
 	}
 	if free, err := freeVRAM(dev); err == nil && needHere > 0 && free < needHere {
 		for _, other := range d.cardSiblings(s) {
-			if other == s || other.specOf().policy == policyResident {
+			if other == s || other.specOf().policy == policyResident ||
+				other.specOf().policy == policyProtected {
 				continue
 			}
 			if up, _ := other.isUp(); up {
@@ -611,8 +616,11 @@ func (d *demesne) spawnLocked(s *tenant) error {
 	if up, _ := s.isUp(); !up && portAliveWithin(s.specOf().url, 250*time.Millisecond) {
 		// One chance to take it back, and only on evidence: see reclaim.go. A holder that
 		// cannot be proven ours is left alone, loudly.
-		killed, rerr := d.reclaimTenant(s)
-		if !killed {
+		adopted, rerr := d.adoptTenant(s)
+		if adopted {
+			return nil
+		}
+		if rerr != nil {
 			reason := "its port is held by a process demesne cannot prove it owns"
 			if rerr != nil {
 				reason = rerr.Error()
@@ -876,6 +884,13 @@ func (d *demesne) supervise(s *tenant) {
 		default:
 		}
 		if !s.isSupervised() {
+			return
+		}
+		// A reload replaces the tenant objects; a supervisor still looping over the old one keeps
+		// spawning against a tenant nobody can see, which is what made Kev flap once a minute:
+		// the supervisor would find a live socket, call it "ours", kill the healthy child it had
+		// just been handed and start another.
+		if live := d.tenantByName(s.specOf().name); live != nil && live != s {
 			return
 		}
 
