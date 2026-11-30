@@ -1052,6 +1052,12 @@ func (d *demesne) joinCgroup(s *tenant, pid int) {
 	if !m.set() || d.cfg.cgroupJoin == "" {
 		return
 	}
+	// A tenant added by a reload has no leaf yet, and cgroup-join refuses a leaf that does not
+	// exist ("no such cgroup"), so the first spawn of every new tenant used to run unlimited with
+	// only a warning. Create it here, where the spawn needs it, rather than waiting for the timer.
+	if _, err := os.Stat(m.leaf); err != nil {
+		d.prepareCgroup(s)
+	}
 	// Direct first: a child of demesne is forked inside /estate/ctl, and the common
 	// ancestor of that and its leaf is /estate, which this user owns. The helper (which
 	// walks the tree, and needs root) is the answer for a process that came from outside.
