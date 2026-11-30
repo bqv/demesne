@@ -298,7 +298,9 @@ func vramDeclared(sp tenantSpec) string {
 }
 
 func idleString(sp tenantSpec) string {
-	if sp.idle == 0 {
+	// A protected tenant is never idle-evicted, whatever its timer says, so printing a duration would
+	// describe an eviction that cannot happen.
+	if sp.idle == 0 || sp.policy == policyProtected || sp.policy == policyResident || sp.policy == policyKeep {
 		return "never"
 	}
 	return sp.idle.String()
